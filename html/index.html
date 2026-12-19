@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>d8-doors Lockpick</title>
+    <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+    <div id="lockpick-root" class="overlay hidden">
+        <div class="panel">
+            <div class="panel-header">
+                <span class="title">LOCKPICK</span>
+                <span id="owner-badge" class="badge hidden">OWNED</span>
+            </div>
+
+            <div class="pins-row" id="pins-row"></div>
+
+            <div class="bar-wrap">
+                <div class="bar-track" id="bar-track">
+                    <div class="bar-sweet" id="bar-sweet"></div>
+                    <div class="bar-needle" id="bar-needle"></div>
+                </div>
+            </div>
+
+            <div class="meta-row">
+                <span id="status-text" class="status">Align the tension pin in the sweet spot</span>
+                <span id="breaks-text" class="breaks">Picks: 2</span>
+            </div>
+
+            <div class="actions">
+                <button id="btn-strike" class="btn primary">STRIKE (SPACE)</button>
+                <button id="btn-cancel" class="btn">CANCEL (ESC)</button>
+            </div>
+        </div>
+    </div>
+    <script src="app.js"></script>
+</body>
+</html>
