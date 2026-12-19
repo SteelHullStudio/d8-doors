@@ -1,5 +1,5 @@
 name 'd8-doors'
-version '0.1.0'
+version '0.1.1'
 author 'Steel Hull Studio'
 description 'Auto-closing doors with owner awareness and a skill-based Minimal Dark lockpicking minigame.'
 min_core_version '0.7.156'

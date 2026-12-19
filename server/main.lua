@@ -384,6 +384,23 @@ AddEventHandler('playerDropped', function(player)
     end
 end)
 
+-- Relock timers only live in memory: a picked door would stay unlocked forever if
+-- this resource stops before its relock fires, so relock them all right now.
+AddEventHandler('onResourceStop', function(name)
+    if name ~= GetCurrentResourceName() or not hasDoorNatives() then return end
+    local isDoor = rawget(_G, 'IsDoorBlock')
+    local setOpen = rawget(_G, 'SetDoorOpen')
+    local setLocked = rawget(_G, 'SetDoorLocked')
+    for key, entry in pairs(pendingRelocks) do
+        pendingRelocks[key] = nil
+        local okD, door = pcall(isDoor, entry.x, entry.y, entry.z)
+        if okD and door then
+            pcall(setOpen, entry.x, entry.y, entry.z, false)
+            pcall(setLocked, entry.x, entry.y, entry.z, true)
+        end
+    end
+end)
+
 -- Public server exports
 exports('SetAutoCloseEnabled', function(source, enabled)
     setAutoCloseFor(source, enabled)

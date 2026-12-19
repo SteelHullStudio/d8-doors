@@ -79,6 +79,14 @@ RegisterNUICallback('lockpickCancel', function(data, cb)
     cb({ ok = true })
 end)
 
+-- A restart mid-minigame must not leave the cursor stuck on screen.
+AddEventHandler('onClientResourceStop', function(name)
+    if name == GetCurrentResourceName() and activeToken then
+        activeToken = nil
+        SetNuiFocus(false, false)
+    end
+end)
+
 RegisterCommand('lockpick', function()
     startLockpick()
 end, false)
