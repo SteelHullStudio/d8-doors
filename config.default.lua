@@ -14,7 +14,7 @@ Config = {
     -- Ignore doors that are locked when auto-closing.
     IgnoreLockedDoors = true,
 
-    -- Substrings of block names (if provided) excluded from auto-closing (e.g. drawbridges/garage doors).
+    -- Substrings of door block names that never close by themselves (drawbridges, garage and vault doors).
     ExcludeDoorKeywords = {
         'drawbridge',
         'garage',

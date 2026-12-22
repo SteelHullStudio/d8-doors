@@ -26,11 +26,15 @@ local function hasDoorNatives()
     return ok
 end
 
+-- The owner's Steam id (as GetPlayerSteamId gives it), or nil. GetBlockOwner answers { steamId, isLandClaim,
+-- isDoorLock }: the door's owner, its lock's owner, or the owner of the land claim it stands in.
 local function safeGetBlockOwner(x, y, z)
     local fn = rawget(_G, 'GetBlockOwner')
     if type(fn) ~= 'function' then return nil end
     local ok, owner = pcall(fn, x, y, z)
-    if ok then return owner end
+    if not ok then return nil end
+    if type(owner) == 'table' then owner = owner.steamId end
+    if type(owner) == 'string' and owner ~= '' then return owner end
     return nil
 end
 
@@ -43,10 +47,10 @@ local function notifyPlayer(source, text, kind)
     end
 end
 
+-- GetPlayer always has a position (all zero before spawning); servers have no GetEntityCoords to ask instead.
 local function getPlayerPos(source)
     local p = GetPlayer(source)
     if p and p.position then return p.position end
-    if p and p.entityId then return GetEntityCoords(p.entityId) end
     return nil
 end
 
@@ -113,6 +117,15 @@ AddEventHandler('doorToggled', function(src, x, y, z, open, blockName)
     end
 
     if src and not isAutoCloseEnabledFor(src) then return end
+    -- Day8Core's doorToggled gives no block name: read it, so the keywords keep drawbridges, garage and vault doors
+    -- from closing by themselves
+    if blockName == nil then
+        local getBlock = rawget(_G, 'GetBlock')
+        if type(getBlock) == 'function' then
+            local okB, b = pcall(getBlock, math.floor(x), math.floor(y), math.floor(z))
+            if okB and type(b) == 'table' then blockName = b.name end
+        end
+    end
     if isExcludedBlockName(blockName) then return end
 
     if not Config or Config.IgnoreLockedDoors ~= false then
