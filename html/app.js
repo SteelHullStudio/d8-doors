@@ -21,10 +21,10 @@
         sweetWidth: 0.16,
         speed: 0.78,
         needlePos: 0,
-        direction: 1,
+        pinStartTs: 0,
+        waiting: false,
         breaksLeft: 2,
         rafId: null,
-        lastTs: 0,
     };
 
     function postNui(action, payload) {
@@ -40,10 +40,9 @@
         statusEl.className = 'status' + (cls ? ' ' + cls : '');
     }
 
-    function randomizeSweetSpot() {
-        const margin = 0.08;
-        const maxStart = Math.max(margin, 1 - state.sweetWidth - margin);
-        state.sweetStart = margin + Math.random() * (maxStart - margin);
+    // The server chooses where each pin's sweet spot is.
+    function showSweetSpot(start) {
+        state.sweetStart = Math.max(0, Math.min(1, Number(start) || 0));
         sweetEl.style.left = (state.sweetStart * 100).toFixed(2) + '%';
         sweetEl.style.width = (state.sweetWidth * 100).toFixed(2) + '%';
     }
@@ -74,22 +73,21 @@
         }
     }
 
-    function tick(ts) {
-        if (!state.open) return;
-        if (!state.lastTs) state.lastTs = ts;
-        const dt = Math.min(0.05, (ts - state.lastTs) / 1000);
-        state.lastTs = ts;
-
+    // The needle runs from 0 to 1 and back from the start of the pin, as the server works it out.
+    function needleAt(t) {
         const pinSpeed = state.speed * (1 + state.currentPin * 0.14);
-        state.needlePos += state.direction * pinSpeed * dt * 2;
-        if (state.needlePos >= 1) {
-            state.needlePos = 1;
-            state.direction = -1;
-        } else if (state.needlePos <= 0) {
-            state.needlePos = 0;
-            state.direction = 1;
-        }
+        const f = ((Math.max(0, t) / 1000) * pinSpeed * 2) % 2;
+        return f <= 1 ? f : 2 - f;
+    }
 
+    function startPin() {
+        state.pinStartTs = performance.now();
+        state.waiting = false;
+    }
+
+    function tick() {
+        if (!state.open) return;
+        if (!state.waiting) state.needlePos = needleAt(performance.now() - state.pinStartTs);
         needleEl.style.left = (state.needlePos * 100).toFixed(2) + '%';
         state.rafId = requestAnimationFrame(tick);
     }
@@ -103,11 +101,10 @@
         state.speed = Math.max(0.35, Math.min(1.6, msg.speed || 0.78));
         state.breaksLeft = Math.max(1, msg.maxBreaks || 2);
         state.needlePos = 0;
-        state.direction = 1;
-        state.lastTs = 0;
 
         ownerBadge.classList.toggle('hidden', !msg.owned);
-        randomizeSweetSpot();
+        showSweetSpot(msg.sweetStart);
+        startPin();
         renderPins();
         setStatus('Strike when the pin enters the sweet spot', '');
         rootEl.classList.remove('hidden');
@@ -124,31 +121,30 @@
     }
 
     function strike() {
-        if (!state.open) return;
-        const inSweet = state.needlePos >= state.sweetStart &&
-            state.needlePos <= (state.sweetStart + state.sweetWidth);
+        if (!state.open || state.waiting) return;
+        state.waiting = true;
+        postNui('lockpickStrike', { token: state.token, t: Math.round(performance.now() - state.pinStartTs) });
+    }
 
-        if (inSweet) {
-            state.currentPin += 1;
-            if (state.currentPin >= state.pins) {
-                const token = state.token;
-                setStatus('Unlocked!', 'ok');
-                closeMinigame();
-                postNui('lockpickComplete', { token });
-                return;
-            }
-            setStatus('Pin ' + state.currentPin + ' set', 'ok');
-            randomizeSweetSpot();
+    // The server's answer to a strike.
+    function onResult(msg) {
+        if (!state.open || msg.token !== state.token) return;
+        if (typeof msg.breaksLeft === 'number') state.breaksLeft = msg.breaksLeft;
+        if (msg.done) {
+            state.currentPin = state.pins;
             renderPins();
-        } else {
-            state.breaksLeft = Math.max(0, state.breaksLeft - 1);
-            renderPins();
-            setStatus('Missed! Tension slipped.', 'err');
-            postNui('lockpickBreak', { token: state.token });
-            if (state.breaksLeft <= 0) {
-                closeMinigame();
-            }
+            setStatus('Unlocked!', 'ok');
+            return;
         }
+        if (msg.hit) {
+            state.currentPin = Math.max(0, (Number(msg.pin) || 1) - 1);
+            setStatus('Pin ' + state.currentPin + ' set', 'ok');
+        } else {
+            setStatus('Missed! Tension slipped.', 'err');
+        }
+        showSweetSpot(msg.sweetStart);
+        renderPins();
+        startPin();
     }
 
     function cancel() {
@@ -177,6 +173,8 @@
         if (!msg || typeof msg !== 'object') return;
         if (msg.type === 'openLockpick') {
             openMinigame(msg);
+        } else if (msg.type === 'pickResult') {
+            onResult(msg);
         } else if (msg.type === 'closeLockpick') {
             closeMinigame();
         }

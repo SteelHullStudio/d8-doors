@@ -44,6 +44,7 @@ RegisterNetEvent('d8-doors:openLockpick', function(data)
         token = data.token,
         pins = data.pins or 3,
         sweetWidth = data.sweetWidth or 0.16,
+        sweetStart = data.sweetStart,
         speed = data.speed or 0.78,
         maxBreaks = data.maxBreaks or 2,
         owned = data.owned == true,
@@ -54,20 +55,25 @@ RegisterNetEvent('d8-doors:closeLockpick', function()
     closeUi()
 end)
 
-RegisterNUICallback('lockpickBreak', function(data, cb)
-    if activeToken and data and data.token == activeToken then
-        TriggerServerEvent('d8-doors:pickBreak', activeToken)
+-- Every strike goes to the server, which says whether it set the pin: t is the time since the pin started.
+RegisterNUICallback('lockpickStrike', function(data, cb)
+    if activeToken and type(data) == 'table' and data.token == activeToken and type(data.t) == 'number' then
+        TriggerServerEvent('d8-doors:strike', activeToken, data.t)
     end
     cb({ ok = true })
 end)
 
-RegisterNUICallback('lockpickComplete', function(data, cb)
-    local token = activeToken
-    closeUi()
-    if token and data and data.token == token then
-        TriggerServerEvent('d8-doors:pickComplete', token)
-    end
-    cb({ ok = true })
+RegisterNetEvent('d8-doors:pickResult', function(data)
+    if type(data) ~= 'table' or data.token ~= activeToken then return end
+    SendNUIMessage({
+        type = 'pickResult',
+        token = data.token,
+        hit = data.hit == true,
+        done = data.done == true,
+        pin = data.pin,
+        sweetStart = data.sweetStart,
+        breaksLeft = data.breaksLeft,
+    })
 end)
 
 RegisterNUICallback('lockpickCancel', function(data, cb)

@@ -5,7 +5,7 @@ local warnedMissingApi = false
 local playerAutoClose = {}   -- source -> boolean
 local pendingCloses = {}     -- coordKey -> { x, y, z, closeAtMs }
 local pendingRelocks = {}    -- coordKey -> { x, y, z, relockAtMs }
-local activeSessions = {}    -- source -> { token, x, y, z, owner, pins, breaks, maxBreaks, startedAt }
+local activeSessions = {}    -- source -> { token, x, y, z, owner, pins, pin, sweet, pinStartedAt, breaks, ... } or { pending }
 local playerCooldowns = {}   -- source -> readyAtMs
 local tokenSeq = 0
 
@@ -194,6 +194,83 @@ end)
 -- =============================================================================
 -- Skill-based Lockpicking
 -- =============================================================================
+-- The server decides every strike. It picks each pin's sweet spot, knows how the needle moves (a steady sweep
+-- from the start of the pin, see needleAt), and judges a strike by the moment the player's game says it struck,
+-- which may not lie in the future nor too far back. A game that sends "unlocked" without playing gets nothing.
+local STRIKE_LAG_MS = 1500     -- how far back a strike may be, for a slow connection
+local STRIKE_AHEAD_MS = 150    -- timer differences between the game and the server
+
+local function clamp(v, lo, hi, default)
+    v = tonumber(v) or default
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+
+local function lockpickCfg()
+    local lp = (Config and Config.Lockpick) or {}
+    return lp, {
+        pins = math.floor(clamp(lp.Pins, 2, 5, 3)),
+        width = clamp(lp.SweetSpotWidth, 0.08, 0.3, 0.16),
+        speed = clamp(lp.NeedleSpeed, 0.35, 1.6, 0.78),
+        maxBreaks = math.floor(clamp(lp.MaxBreaks, 1, 10, 2)),
+        item = lp.ItemName or 'resourceLockPick',
+    }
+end
+
+--- Where the needle is (0..1) t ms after a pin started: it runs from 0 to 1 and back, faster on each next pin.
+function D8DoorsNeedleAt(t, speed, pinIndex)
+    local pinSpeed = speed * (1 + (pinIndex - 1) * 0.14)
+    local u = (math.max(0, t) / 1000) * pinSpeed * 2
+    local f = u % 2
+    if f <= 1 then return f end
+    return 2 - f
+end
+
+local function newSweetSpot(width)
+    local margin = 0.08
+    local maxStart = math.max(margin, 1 - width - margin)
+    return margin + math.random() * (maxStart - margin)
+end
+
+local function sessionNear(source, sess, extra)
+    local lp = (Config and Config.Lockpick) or {}
+    local ppos = getPlayerPos(source)
+    if not ppos then return false end
+    return dist3(ppos, { x = sess.x + 0.5, y = sess.y + 0.5, z = sess.z + 0.5 }) <= (lp.MaxServerDistance or 4.2) + (extra or 0)
+end
+
+local function endSession(source, reason)
+    local lp = (Config and Config.Lockpick) or {}
+    activeSessions[source] = nil
+    playerCooldowns[source] = GetGameTimer() + ((lp.CooldownSeconds or 12) * 1000)
+    TriggerClientEvent('d8-doors:closeLockpick', source, { reason = reason })
+end
+
+local function openSession(source, bx, by, bz, owner)
+    local _, c = lockpickCfg()
+    local now = GetGameTimer()
+    tokenSeq = tokenSeq + 1
+    local token = tostring(source) .. ':' .. tostring(tokenSeq) .. ':' .. tostring(now)
+    local sess = {
+        token = token, x = bx, y = by, z = bz, owner = owner,
+        pins = c.pins, pin = 1, width = c.width, speed = c.speed,
+        sweet = newSweetSpot(c.width), pinStartedAt = now,
+        breaks = 0, maxBreaks = c.maxBreaks, startedAt = now, busy = false,
+    }
+    activeSessions[source] = sess
+    TriggerClientEvent('d8-doors:openLockpick', source, {
+        token = token,
+        pins = sess.pins,
+        sweetWidth = sess.width,
+        sweetStart = sess.sweet,
+        speed = sess.speed,
+        maxBreaks = sess.maxBreaks,
+        itemName = c.item,
+        owned = (owner ~= nil and owner ~= ''),
+    })
+end
+
 RegisterNetEvent('d8-doors:startLockpick', {
     rate = 2,
     burst = 4,
@@ -201,7 +278,7 @@ RegisterNetEvent('d8-doors:startLockpick', {
     args = { 'number', 'number', 'number' },
 }, function(x, y, z)
     local source = source
-    local lp = (Config and Config.Lockpick) or {}
+    local lp, c = lockpickCfg()
     if lp.Enabled == false then
         notifyPlayer(source, 'Lockpicking is disabled on this server.', 'error')
         return
@@ -210,12 +287,15 @@ RegisterNetEvent('d8-doors:startLockpick', {
         notifyPlayer(source, 'Door lockpicking requires Day8Core 0.7.156+.', 'error')
         return
     end
-    if activeSessions[source] then
+    local now = GetGameTimer()
+    local current = activeSessions[source]
+    -- a question to the game that never came back does not block the player for ever
+    if current and current.pending and now - (current.since or 0) > 5000 then current = nil end
+    if current then
         notifyPlayer(source, 'You are already picking a lock.', 'info')
         return
     end
 
-    local now = GetGameTimer()
     local readyAt = playerCooldowns[source] or 0
     if now < readyAt then
         local rem = math.ceil((readyAt - now) / 1000)
@@ -226,7 +306,7 @@ RegisterNetEvent('d8-doors:startLockpick', {
     local bx, by, bz = math.floor(x), math.floor(y), math.floor(z)
     local ppos = getPlayerPos(source)
     local maxDist = lp.MaxServerDistance or 4.2
-    if ppos and dist3(ppos, { x = bx + 0.5, y = by + 0.5, z = bz + 0.5 }) > maxDist then
+    if not ppos or dist3(ppos, { x = bx + 0.5, y = by + 0.5, z = bz + 0.5 }) > maxDist then
         notifyPlayer(source, 'Move closer to the door.', 'error')
         return
     end
@@ -258,121 +338,133 @@ RegisterNetEvent('d8-doors:startLockpick', {
         end
     end
 
-    tokenSeq = tokenSeq + 1
-    local token = tostring(source) .. ':' .. tostring(tokenSeq) .. ':' .. tostring(now)
-    local pins = math.max(2, math.min(5, tonumber(lp.Pins) or 3))
-    local maxBreaks = math.max(1, tonumber(lp.MaxBreaks) or 2)
-
-    activeSessions[source] = {
-        token = token,
-        x = bx,
-        y = by,
-        z = bz,
-        owner = owner,
-        pins = pins,
-        breaks = 0,
-        maxBreaks = maxBreaks,
-        startedAt = now,
-    }
-
-    TriggerClientEvent('d8-doors:openLockpick', source, {
-        token = token,
-        pins = pins,
-        sweetWidth = lp.SweetSpotWidth or 0.16,
-        speed = lp.NeedleSpeed or 0.78,
-        maxBreaks = maxBreaks,
-        itemName = lp.ItemName or 'resourceLockPick',
-        owned = (owner ~= nil and owner ~= ''),
-    })
+    -- Only with a lockpick on you: the server asks the game, not the player's word.
+    activeSessions[source] = { pending = true, since = now }
+    local mine = activeSessions[source]
+    local function noPick()
+        if activeSessions[source] == mine then activeSessions[source] = nil end
+        notifyPlayer(source, 'You need a lockpick.', 'error')
+    end
+    local countFn = rawget(_G, 'GetItemCount')
+    if type(countFn) ~= 'function' then noPick() return end
+    local ok = pcall(countFn, source, c.item, function(count)
+        if activeSessions[source] ~= mine then return end
+        if (tonumber(count) or 0) < 1 then noPick() return end
+        openSession(source, bx, by, bz, owner)
+    end)
+    if not ok then noPick() end
 end)
 
-RegisterNetEvent('d8-doors:pickBreak', {
-    rate = 4,
-    burst = 6,
+local function finishUnlock(source, sess)
+    local lp = (Config and Config.Lockpick) or {}
+    if not hasDoorNatives() then return end
+    local setLocked = rawget(_G, 'SetDoorLocked')
+    local setOpen = rawget(_G, 'SetDoorOpen')
+    pcall(setLocked, sess.x, sess.y, sess.z, false)
+    pcall(setOpen, sess.x, sess.y, sess.z, true)
+
+    if lp.OneTimeUnlock ~= false then
+        local key = coordKey(sess.x, sess.y, sess.z)
+        local relockSec = math.max(5, tonumber(lp.RelockSeconds) or 20)
+        pendingRelocks[key] = {
+            x = sess.x,
+            y = sess.y,
+            z = sess.z,
+            relockAtMs = GetGameTimer() + math.floor(relockSec * 1000),
+        }
+    end
+
+    notifyPlayer(source, 'Lock picked successfully.', 'success')
+
+    -- Dispatch hook for orp-police or other alert listeners.
+    TriggerEvent('d8-doors:lockpicked', {
+        source = source,
+        playerName = GetPlayerName(source) or 'Unknown',
+        pos = { x = sess.x, y = sess.y, z = sess.z },
+        owner = sess.owner,
+        oneTimeUnlock = lp.OneTimeUnlock ~= false,
+    })
+end
+
+-- One strike: t = ms since the current pin started, on the player's own clock.
+RegisterNetEvent('d8-doors:strike', {
+    rate = 6,
+    burst = 8,
     maxBytes = 128,
-    args = { 'string' },
-}, function(token)
+    args = { { type = 'string', max = 64 }, 'number' },
+}, function(token, t)
     local source = source
     local sess = activeSessions[source]
-    if not sess or sess.token ~= token then return end
+    if not sess or sess.pending or sess.token ~= token or sess.busy then return end
+    local lp, c = lockpickCfg()
 
-    local lp = (Config and Config.Lockpick) or {}
-    local itemName = lp.ItemName or 'resourceLockPick'
-    sess.breaks = sess.breaks + 1
+    if not sessionNear(source, sess, 1.5) then
+        endSession(source, 'moved')
+        notifyPlayer(source, 'You moved away from the door.', 'error')
+        return
+    end
 
-    TakeItem(source, itemName, 1, function(ok)
-        if not ok then
+    local now = GetGameTimer()
+    local elapsed = now - sess.pinStartedAt
+    t = tonumber(t) or -1
+    local hit = false
+    if t >= 0 and t <= elapsed + STRIKE_AHEAD_MS and t >= elapsed - STRIKE_LAG_MS then
+        local pos = D8DoorsNeedleAt(t, sess.speed, sess.pin)
+        hit = pos >= sess.sweet and pos <= sess.sweet + sess.width
+    end
+
+    if hit then
+        sess.pin = sess.pin + 1
+        if sess.pin > sess.pins then
             activeSessions[source] = nil
-            playerCooldowns[source] = GetGameTimer() + ((lp.CooldownSeconds or 12) * 1000)
-            TriggerClientEvent('d8-doors:closeLockpick', source, { reason = 'no_item' })
+            playerCooldowns[source] = now + ((lp.CooldownSeconds or 12) * 1000)
+            TriggerClientEvent('d8-doors:pickResult', source, { token = token, hit = true, done = true })
+            TriggerClientEvent('d8-doors:closeLockpick', source, { reason = 'unlocked' })
+            if lp.ConsumeOnSuccess then
+                sess.busy = true
+                TakeItem(source, c.item, 1, function(ok)
+                    if ok then
+                        finishUnlock(source, sess)
+                    else
+                        notifyPlayer(source, 'No lockpick available to finish.', 'error')
+                    end
+                end)
+            else
+                finishUnlock(source, sess)
+            end
+            return
+        end
+        sess.sweet = newSweetSpot(sess.width)
+        sess.pinStartedAt = now
+        TriggerClientEvent('d8-doors:pickResult', source, {
+            token = token, hit = true, pin = sess.pin, sweetStart = sess.sweet,
+            breaksLeft = sess.maxBreaks - sess.breaks,
+        })
+        return
+    end
+
+    -- A miss: the tension slips and a lockpick breaks.
+    sess.breaks = sess.breaks + 1
+    sess.busy = true
+    TakeItem(source, c.item, 1, function(ok)
+        sess.busy = false
+        if activeSessions[source] ~= sess then return end
+        if not ok then
+            endSession(source, 'no_item')
             notifyPlayer(source, 'You ran out of lockpicks.', 'error')
             return
         end
-
         if sess.breaks >= sess.maxBreaks then
-            activeSessions[source] = nil
-            playerCooldowns[source] = GetGameTimer() + ((lp.CooldownSeconds or 12) * 1000)
-            TriggerClientEvent('d8-doors:closeLockpick', source, { reason = 'broken' })
+            endSession(source, 'broken')
             notifyPlayer(source, 'Your lockpick snapped.', 'error')
+            return
         end
-    end)
-end)
-
-RegisterNetEvent('d8-doors:pickComplete', {
-    rate = 2,
-    burst = 3,
-    maxBytes = 128,
-    args = { 'string' },
-}, function(token)
-    local source = source
-    local sess = activeSessions[source]
-    if not sess or sess.token ~= token then return end
-    activeSessions[source] = nil
-
-    local lp = (Config and Config.Lockpick) or {}
-    playerCooldowns[source] = GetGameTimer() + ((lp.CooldownSeconds or 12) * 1000)
-
-    local function finishUnlock()
-        if not hasDoorNatives() then return end
-        local setLocked = rawget(_G, 'SetDoorLocked')
-        local setOpen = rawget(_G, 'SetDoorOpen')
-        pcall(setLocked, sess.x, sess.y, sess.z, false)
-        pcall(setOpen, sess.x, sess.y, sess.z, true)
-
-        if lp.OneTimeUnlock ~= false then
-            local key = coordKey(sess.x, sess.y, sess.z)
-            local relockSec = math.max(5, tonumber(lp.RelockSeconds) or 20)
-            pendingRelocks[key] = {
-                x = sess.x,
-                y = sess.y,
-                z = sess.z,
-                relockAtMs = GetGameTimer() + math.floor(relockSec * 1000),
-            }
-        end
-
-        notifyPlayer(source, 'Lock picked successfully.', 'success')
-
-        -- Dispatch hook for orp-police or other alert listeners.
-        TriggerEvent('d8-doors:lockpicked', {
-            source = source,
-            playerName = GetPlayerName(source) or 'Unknown',
-            pos = { x = sess.x, y = sess.y, z = sess.z },
-            owner = sess.owner,
-            oneTimeUnlock = lp.OneTimeUnlock ~= false,
+        sess.pinStartedAt = GetGameTimer()
+        TriggerClientEvent('d8-doors:pickResult', source, {
+            token = token, hit = false, pin = sess.pin, sweetStart = sess.sweet,
+            breaksLeft = sess.maxBreaks - sess.breaks,
         })
-    end
-
-    if lp.ConsumeOnSuccess then
-        TakeItem(source, lp.ItemName or 'resourceLockPick', 1, function(ok)
-            if ok then
-                finishUnlock()
-            else
-                notifyPlayer(source, 'No lockpick available to finish.', 'error')
-            end
-        end)
-    else
-        finishUnlock()
-    end
+    end)
 end)
 
 RegisterNetEvent('d8-doors:pickCancel', {
